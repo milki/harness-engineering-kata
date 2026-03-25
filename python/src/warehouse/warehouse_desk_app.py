@@ -1,5 +1,19 @@
+import time as _time
+from dataclasses import dataclass
+from typing import Callable, Optional
+
+
+@dataclass
+class Reservation:
+    reservation_id: str
+    customer: str
+    sku: str
+    qty: int
+    expires_at: float
+
+
 class WarehouseDeskApp:
-    def __init__(self):
+    def __init__(self, time_provider: Optional[Callable[[], float]] = None):
         self._stock: dict[str, int] = {}
         self._reserved: dict[str, int] = {}
         self._price: dict[str, float] = {}
@@ -9,6 +23,9 @@ class WarehouseDeskApp:
         self._event_log: list[str] = []
         self._cash_balance: float = 0.0
         self._next_order_number: int = 1001
+        self._next_reservation_number: int = 1001
+        self._reservations: dict[str, Reservation] = {}
+        self._time_provider = time_provider or _time.time
 
     def seed_data(self):
         self._stock = {"PEN-BLACK": 40, "PEN-BLUE": 25, "NOTE-A5": 15, "STAPLER": 4}
@@ -33,7 +50,22 @@ class WarehouseDeskApp:
             self.process_line(command)
         self.print_end_of_day_report()
 
+    def _expire_reservations(self):
+        now = self._time_provider()
+        expired_ids = [
+            rid for rid, r in self._reservations.items()
+            if now >= r.expires_at
+        ]
+        for rid in expired_ids:
+            r = self._reservations.pop(rid)
+            self._reserved[r.sku] = self._reserved.get(r.sku, 0) - r.qty
+            self._event_log.append(
+                f"reservation {rid} expired for {r.customer} sku={r.sku} qty={r.qty}"
+            )
+
     def process_line(self, line: str):
+        self._expire_reservations()
+
         parts = line.split(";")
         cmd = parts[0]
 
@@ -94,12 +126,84 @@ class WarehouseDeskApp:
             self._event_log.append(f"count {sku} onHand={on_hand} reserved={reserved} available={available}")
             return
 
+        if cmd == "RESERVE":
+            customer, sku = parts[1], parts[2]
+            qty, minutes = int(parts[3].strip()), int(parts[4].strip())
+            on_hand = self._stock.get(sku, 0)
+            reserved = self._reserved.get(sku, 0)
+            available = on_hand - reserved
+            if available < qty:
+                self._event_log.append(
+                    f"cannot reserve {qty} of {sku} for {customer}: "
+                    f"insufficient stock (available={available})"
+                )
+                return
+            reservation_id = f"R{self._next_reservation_number}"
+            self._next_reservation_number += 1
+            expires_at = self._time_provider() + minutes * 60
+            self._reservations[reservation_id] = Reservation(
+                reservation_id=reservation_id,
+                customer=customer,
+                sku=sku,
+                qty=qty,
+                expires_at=expires_at,
+            )
+            self._reserved[sku] = reserved + qty
+            self._event_log.append(
+                f"reservation {reservation_id} created for {customer} "
+                f"sku={sku} qty={qty} expires_in={minutes}min"
+            )
+            return
+
+        if cmd == "CONFIRM":
+            reservation_id = parts[1]
+            reservation = self._reservations.pop(reservation_id, None)
+            if reservation is None:
+                self._event_log.append(
+                    f"reservation {reservation_id} not found or already completed"
+                )
+                return
+            sku = reservation.sku
+            qty = reservation.qty
+            self._reserved[sku] = self._reserved.get(sku, 0) - qty
+            self._stock[sku] = self._stock.get(sku, 0) - qty
+            order_total = self._price.get(sku, 0.0) * qty
+            self._cash_balance += order_total
+            order_id = f"O{self._next_order_number}"
+            self._next_order_number += 1
+            self._order_status[order_id] = "SHIPPED"
+            self._order_sku[order_id] = sku
+            self._order_qty[order_id] = qty
+            self._event_log.append(
+                f"reservation {reservation_id} confirmed as order {order_id} "
+                f"shipped to {reservation.customer} amount={order_total}"
+            )
+            return
+
+        if cmd == "RELEASE":
+            reservation_id = parts[1]
+            reservation = self._reservations.pop(reservation_id, None)
+            if reservation is None:
+                self._event_log.append(
+                    f"reservation {reservation_id} not found or already completed"
+                )
+                return
+            self._reserved[reservation.sku] = (
+                self._reserved.get(reservation.sku, 0) - reservation.qty
+            )
+            self._event_log.append(
+                f"reservation {reservation_id} released for {reservation.customer} "
+                f"sku={reservation.sku} qty={reservation.qty}"
+            )
+            return
+
         if cmd == "DUMP":
             print("---- dump ----")
             print(f"stock={self._stock}")
             print(f"reserved={self._reserved}")
             print(f"orders={self._order_status}")
             print(f"cashBalance={self._cash_balance}")
+            print(f"reservations={list(self._reservations.keys())}")
             return
 
         self._event_log.append(f"unknown command: {line}")
